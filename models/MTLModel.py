@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import collections
+from .RetentionLayer import RouteRetentionMemory
 
 # The top-level model you will use
 __all__ = ['MTLModel_ET']
@@ -185,7 +186,13 @@ class MTLModel_ET(nn.Module):
             attr = torch.cat((state.load[:, :, None], state.current_time[:, :, None], state.length[:, :, None], state.open[:, :, None]), dim=2)
             
             # <<< MODIFIED >>> Pass the new context vector to the decoder
-            probs = self.decoder(encoded_last_node, attr, self.multi_level_context, ninf_mask=state.ninf_mask)
+            probs = self.decoder(
+                encoded_last_node,
+                attr,
+                self.multi_level_context,
+                ninf_mask=state.ninf_mask,
+                reset_mask=(state.current_node == 0),
+            )
 
             if selected is None:
                 if self.training or self.eval_type == 'softmax':
@@ -211,12 +218,18 @@ class MTL_Decoder(nn.Module):
 
         # <<< NEW >>> Calculate the size of the concatenated context vector
         # Number of downsampling levels + 1 for the initial level + 1 for the bottleneck
-        num_context_levels = 3 + 1 
+        num_context_levels = 3 + 1
         context_dim = embedding_dim * num_context_levels
+        self.use_retention_decoder = self.model_params.get('use_retention_decoder', False)
 
         # <<< MODIFIED >>> The query projection layer now accepts the extra context
         self.Wq_last = nn.Linear(embedding_dim + 4 + context_dim, head_num * qkv_dim, bias=False)
-        
+        if self.use_retention_decoder:
+            self.retention_in = nn.Linear(embedding_dim + 4 + context_dim, embedding_dim)
+            self.route_retention = RouteRetentionMemory(**model_params)
+            self.Wq_retained = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+            self.route_memory_state = None
+
         self.Wk = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
         self.Wv = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
         self.multi_head_combine = nn.Linear(head_num * qkv_dim, embedding_dim)
@@ -233,8 +246,13 @@ class MTL_Decoder(nn.Module):
         self.k = reshape_by_heads(self.Wk(encoded_nodes), head_num=head_num)
         self.v = reshape_by_heads(self.Wv(encoded_nodes), head_num=head_num)
         self.single_head_key = encoded_nodes.transpose(1, 2)
+        self.reset_retention_state()
 
-    def forward(self, encoded_last_node, attr, multi_level_context, ninf_mask):
+    def reset_retention_state(self):
+        if self.use_retention_decoder:
+            self.route_memory_state = None
+
+    def forward(self, encoded_last_node, attr, multi_level_context, ninf_mask, reset_mask=None):
         batch_size, pomo_size, embedding_dim = encoded_last_node.shape
         head_num = self.model_params['head_num']
         
@@ -243,8 +261,17 @@ class MTL_Decoder(nn.Module):
         #print(context_expanded.shape)
         # <<< MODIFIED >>> Concatenate the context vector into the query input
         input_cat = torch.cat((encoded_last_node, attr, context_expanded), dim=2)
-        
-        q = reshape_by_heads(self.Wq_last(input_cat), head_num=head_num)
+
+        if self.use_retention_decoder:
+            route_token = F.relu(self.retention_in(input_cat))
+            route_token, self.route_memory_state = self.route_retention(
+                route_token,
+                self.route_memory_state,
+                reset_mask=reset_mask,
+            )
+            q = reshape_by_heads(self.Wq_retained(route_token), head_num=head_num)
+        else:
+            q = reshape_by_heads(self.Wq_last(input_cat), head_num=head_num)
         
         #proj_1 = nn.Parameter(torch.randn(embedding_dim // 8, embedding_dim //16) / (embedding_dim//16 ** 0.5), requires_grad=False)
         #proj_2 = nn.Parameter(torch.randn(embedding_dim // 8, embedding_dim //16) / (embedding_dim//16 ** 0.5), requires_grad=False)

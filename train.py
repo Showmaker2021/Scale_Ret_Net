@@ -15,7 +15,10 @@ def args2dict(args):
                     "qkv_dim": args.qkv_dim, "head_num": args.head_num, "logit_clipping": args.logit_clipping,
                     "ff_hidden_dim": args.ff_hidden_dim, "num_experts": args.num_experts, "eval_type": args.eval_type,
                     "norm": args.norm, "norm_loc": args.norm_loc, "expert_loc": args.expert_loc, "problem": args.problem,
-                    "topk": args.topk, "routing_level": args.routing_level, "routing_method": args.routing_method}
+                    "topk": args.topk, "routing_level": args.routing_level, "routing_method": args.routing_method,
+                    "use_retention_decoder": args.use_retention_decoder,
+                    "retention_layer_num": args.retention_layer_num,
+                    "retention_decay": args.retention_decay}
     optimizer_params = {"optimizer": {"lr": args.lr, "weight_decay": args.weight_decay},
                         "scheduler": {"milestones": args.milestones, "gamma": args.gamma}}
     trainer_params = {"epochs": args.epochs, "train_episodes": args.train_episodes,
@@ -52,6 +55,12 @@ if __name__ == "__main__":
     parser.add_argument('--expert_loc', type=str, nargs='+', default=['Enc0', 'Enc1', 'Enc2', 'Enc3', 'Enc4', 'Enc5', 'Dec'], help="where to use MOE")
     parser.add_argument('--routing_level', type=str, default="node", choices=["node", "instance", "problem"], help="routing level for MOE")
     parser.add_argument('--routing_method', type=str, default="input_choice", choices=["input_choice", "expert_choice", "soft_moe", "random"], help="only for token-level and instance-level routing")
+    parser.add_argument('--use_retention_decoder', action='store_true',
+                        help="enable RetNet-style route memory inside the decoder")
+    parser.add_argument('--retention_layer_num', type=int, default=1,
+                        help="number of route-retention layers in the decoder")
+    parser.add_argument('--retention_decay', type=float, default=0.9,
+                        help="retention memory decay used by the decoder")
 
     # optimizer_params
     parser.add_argument('--lr', type=float, default=1e-4)

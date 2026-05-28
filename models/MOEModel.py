@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from .MOELayer import MoE
+from .RetentionLayer import RouteRetentionMemory
 
 # The public name is kept as MOEModel, but it now uses the U-Net architecture internally.
 __all__ = ['MOEModel']
@@ -104,7 +105,13 @@ class MOEModel(nn.Module):
             attr = torch.cat((state.load[:, :, None], state.current_time[:, :, None], state.length[:, :, None], state.open[:, :, None]), dim=2)
             
             # Pass the multi-level context to the decoder
-            probs, decoder_moe_loss = self.decoder(encoded_last_node, attr, self.multi_level_context, ninf_mask=state.ninf_mask)
+            probs, decoder_moe_loss = self.decoder(
+                encoded_last_node,
+                attr,
+                self.multi_level_context,
+                ninf_mask=state.ninf_mask,
+                reset_mask=(state.current_node == 0),
+            )
             self.aux_loss += decoder_moe_loss
 
             if selected is None:
@@ -210,9 +217,15 @@ class MTL_Decoder(nn.Module):
         node_schedule = self.model_params.get('node_schedule', [75, 50, 25])
         num_context_levels = len(node_schedule) + 1
         context_dim = embedding_dim * num_context_levels
+        self.use_retention_decoder = self.model_params.get('use_retention_decoder', False)
 
         # Wq_last now includes the context dimension
         self.Wq_last = nn.Linear(embedding_dim + 4 + context_dim, head_num * qkv_dim, bias=False)
+        if self.use_retention_decoder:
+            self.retention_in = nn.Linear(embedding_dim + 4 + context_dim, embedding_dim)
+            self.route_retention = RouteRetentionMemory(**model_params)
+            self.Wq_retained = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+            self.route_memory_state = None
         self.Wk = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
         self.Wv = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
 
@@ -232,9 +245,14 @@ class MTL_Decoder(nn.Module):
         self.k = reshape_by_heads(self.Wk(encoded_nodes), head_num=head_num)
         self.v = reshape_by_heads(self.Wv(encoded_nodes), head_num=head_num)
         self.single_head_key = encoded_nodes.transpose(1, 2)
+        self.reset_retention_state()
+
+    def reset_retention_state(self):
+        if self.use_retention_decoder:
+            self.route_memory_state = None
 
     # Forward signature is now changed to accept the context
-    def forward(self, encoded_last_node, attr, multi_level_context, ninf_mask):
+    def forward(self, encoded_last_node, attr, multi_level_context, ninf_mask, reset_mask=None):
         moe_loss = 0
         batch_size, pomo_size, _ = encoded_last_node.shape
         head_num = self.model_params['head_num']
@@ -242,7 +260,16 @@ class MTL_Decoder(nn.Module):
         context_expanded = multi_level_context.unsqueeze(1).expand(-1, pomo_size, -1)
         input_cat = torch.cat((encoded_last_node, attr, context_expanded), dim=2)
 
-        o = self.Wq_last(input_cat)
+        if self.use_retention_decoder:
+            route_token = F.relu(self.retention_in(input_cat))
+            route_token, self.route_memory_state = self.route_retention(
+                route_token,
+                self.route_memory_state,
+                reset_mask=reset_mask,
+            )
+            o = self.Wq_retained(route_token)
+        else:
+            o = self.Wq_last(input_cat)
         q_last = reshape_by_heads(o, head_num=head_num)
         q = q_last
 

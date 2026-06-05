@@ -18,7 +18,11 @@ def args2dict(args):
                     "topk": args.topk, "routing_level": args.routing_level, "routing_method": args.routing_method,
                     "use_retention_decoder": args.use_retention_decoder,
                     "retention_layer_num": args.retention_layer_num,
-                    "retention_decay": args.retention_decay}
+                    "retention_decay": args.retention_decay,
+                    "use_retention_encoder": args.use_retention_encoder,
+                    "refinement_layer_num": args.refinement_layer_num,
+                    "use_dtm": args.use_dtm,
+                    "use_spatial_decay": args.use_spatial_decay}
     tester_params = {"checkpoint": args.checkpoint, "test_episodes": args.test_episodes, "test_batch_size": args.test_batch_size,
                      "sample_size": args.sample_size, "aug_factor": args.aug_factor, "aug_batch_size": args.aug_batch_size,
                      "test_set_path": args.test_set_path, "test_set_opt_sol_path": args.test_set_opt_sol_path,
@@ -62,6 +66,14 @@ if __name__ == "__main__":
                         help="number of route-retention layers in the decoder")
     parser.add_argument('--retention_decay', type=float, default=0.9,
                         help="retention memory decay used by the decoder")
+    parser.add_argument('--use_retention_encoder', action='store_true',
+                        help="replace global refinement attention layers with orderless parallel retention in the encoder (O(N·d²) instead of O(N²))")
+    parser.add_argument('--refinement_layer_num', type=int, default=2,
+                        help="number of global refinement layers after U-Net encoder (attention or retention depending on --use_retention_encoder)")
+    parser.add_argument('--use_dtm', action='store_true',
+                        help="enable Dynamic Task Memory: per-step task conditioning via CrossAttn(E_task, S_global) instead of static multi_level_context")
+    parser.add_argument('--use_spatial_decay', action='store_true',
+                        help="enable Spatial-Semantic Decay Kernel in encoder retention: D[i,j]=exp(-λ·f(coord_i,coord_j,...)) instead of D=1")
 
     # tester_params
     parser.add_argument('--checkpoint', type=str, default=None, help="load pretrained model to evaluate")

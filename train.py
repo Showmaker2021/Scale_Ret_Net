@@ -18,7 +18,11 @@ def args2dict(args):
                     "topk": args.topk, "routing_level": args.routing_level, "routing_method": args.routing_method,
                     "use_retention_decoder": args.use_retention_decoder,
                     "retention_layer_num": args.retention_layer_num,
-                    "retention_decay": args.retention_decay}
+                    "retention_decay": args.retention_decay,
+                    "use_retention_encoder": args.use_retention_encoder,
+                    "refinement_layer_num": args.refinement_layer_num,
+                    "use_dtm": args.use_dtm,
+                    "use_spatial_decay": args.use_spatial_decay}
     optimizer_params = {"optimizer": {"lr": args.lr, "weight_decay": args.weight_decay},
                         "scheduler": {"milestones": args.milestones, "gamma": args.gamma}}
     trainer_params = {"epochs": args.epochs, "train_episodes": args.train_episodes,
@@ -61,6 +65,14 @@ if __name__ == "__main__":
                         help="number of route-retention layers in the decoder")
     parser.add_argument('--retention_decay', type=float, default=0.9,
                         help="retention memory decay used by the decoder")
+    parser.add_argument('--use_retention_encoder', action='store_true',
+                        help="replace global refinement attention layers with orderless parallel retention in the encoder (O(N·d²) instead of O(N²))")
+    parser.add_argument('--refinement_layer_num', type=int, default=2,
+                        help="number of global refinement layers after U-Net encoder (attention or retention depending on --use_retention_encoder)")
+    parser.add_argument('--use_dtm', action='store_true',
+                        help="enable Dynamic Task Memory: per-step task conditioning via CrossAttn(E_task, S_global) instead of static multi_level_context")
+    parser.add_argument('--use_spatial_decay', action='store_true',
+                        help="enable Spatial-Semantic Decay Kernel in encoder retention: D[i,j]=exp(-λ·f(coord_i,coord_j,...)) instead of D=1")
 
     # optimizer_params
     parser.add_argument('--lr', type=float, default=1e-4)

@@ -140,15 +140,16 @@ def get_env(problem):
 
 
 def get_model(model_type):
-    from models import SINGLEModel, MOEModel, MTLModel_ET
-    if model_type == "MTL":
-        return MTLModel_ori
-    elif model_type == "MTL_ET":
+    #from models import SINGLEModel, MOEModel, MTLModel_ET
+    from models import MOEModel, MTLModel_ET
+    #if model_type == "MTL":
+        #return MTLModel_ori
+    if model_type == "MTL_ET":
         return MTLModel_ET
     elif model_type == "MOE":
         return MOEModel
-    elif model_type == "SINGLE":
-        return SINGLEModel
+    #elif model_type == "SINGLE":
+        #return SINGLEModel
     else:
         return NotImplementedError
 

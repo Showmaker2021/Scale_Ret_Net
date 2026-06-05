@@ -76,22 +76,22 @@ class Trainer:
 
             all_done = (epoch == self.trainer_params['epochs'])
             model_save_interval = self.trainer_params['model_save_interval']
-            validation_interval = self.trainer_params['validation_interval']
+            # validation_interval = self.trainer_params['validation_interval']
 
             # MTL Validation & save latest images
-            if epoch == 1 or (epoch % validation_interval == 0):
-                val_problems = ["CVRP", 
-                                "OVRP", "VRPB", "VRPL", "VRPTW", "OVRPTW"]
+            #if epoch == 1 or (epoch % validation_interval == 0):
+                #val_problems = ["CVRP", 
+                                #"OVRP", "VRPB", "VRPL", "VRPTW", "OVRPTW"]
                                 #"OVRPB", "OVRPL", "VRPBL", "VRPBTW", "VRPLTW", "OVRPBL", "OVRPBTW", "OVRPLTW", "VRPBLTW", "OVRPBLTW"]
-                val_episodes, problem_size = 1000, self.env_params['problem_size']
-                dir = [os.path.join("./data", prob) for prob in val_problems]
-                paths = ["{}{}_uniform.pkl".format(prob.lower(), problem_size) for prob in val_problems]
-                val_envs = [get_env(prob)[0] for prob in val_problems]
-                for i, path in enumerate(paths):
+                #val_episodes, problem_size = 1000, self.env_params['problem_size']
+                #dir = [os.path.join("./data", prob) for prob in val_problems]
+                #paths = ["{}{}_uniform.pkl".format(prob.lower(), problem_size) for prob in val_problems]
+                #val_envs = [get_env(prob)[0] for prob in val_problems]
+                #for i, path in enumerate(paths):
                     # if no optimal solution provided, set compute_gap to False
-                    score, gap = self._val_and_stat(dir[i], path, val_envs[i](**{"problem_size": problem_size, "pomo_size": problem_size}), batch_size=500, val_episodes=val_episodes, compute_gap=True)
-                    self.result_log["val_score"].append(score)
-                    self.result_log["val_gap"].append(gap)
+                    #score, gap = self._val_and_stat(dir[i], path, val_envs[i](**{"problem_size": problem_size, "pomo_size": problem_size}), batch_size=500, val_episodes=val_episodes, compute_gap=True)
+                    #self.result_log["val_score"].append(score)
+                    #self.result_log["val_gap"].append(gap)
 
                 #score_image_prefix = '{}/latest_val_score'.format(self.log_path)
                 #gap_image_prefix = '{}/latest_val_gap'.format(self.log_path)

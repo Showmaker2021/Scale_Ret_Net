@@ -22,7 +22,8 @@ def args2dict(args):
                     "use_retention_encoder": args.use_retention_encoder,
                     "refinement_layer_num": args.refinement_layer_num,
                     "use_dtm": args.use_dtm,
-                    "use_spatial_decay": args.use_spatial_decay}
+                    "use_spatial_decay": args.use_spatial_decay,
+                    "encoder_type": args.encoder_type}
     optimizer_params = {"optimizer": {"lr": args.lr, "weight_decay": args.weight_decay},
                         "scheduler": {"milestones": args.milestones, "gamma": args.gamma}}
     trainer_params = {"epochs": args.epochs, "train_episodes": args.train_episodes,
@@ -73,6 +74,13 @@ if __name__ == "__main__":
                         help="enable Dynamic Task Memory: per-step task conditioning via CrossAttn(E_task, S_global) instead of static multi_level_context")
     parser.add_argument('--use_spatial_decay', action='store_true',
                         help="enable Spatial-Semantic Decay Kernel in encoder retention: D[i,j]=exp(-λ·f(coord_i,coord_j,...)) instead of D=1")
+    parser.add_argument('--encoder_type', type=str, default='unet',
+                        choices=['unet', 'retention'],
+                        help="'unet': original U-Net encoder (default, backward compatible); "
+                             "'retention': flat RetentionOnlyEncoder — O(N·d²) end-to-end, "
+                             "recommended for large N (200/500/1000). "
+                             "When encoder_type=retention, --refinement_layer_num is ignored "
+                             "and --encoder_layer_num controls the number of retention layers.")
 
     # optimizer_params
     parser.add_argument('--lr', type=float, default=1e-4)

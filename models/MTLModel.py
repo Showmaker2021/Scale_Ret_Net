@@ -15,8 +15,86 @@ __all__ = ['MTLModel_ET']
 
 
 # ==============================================================================
-# U-NET ENCODER AND HELPER MODULES (WITH MODIFICATIONS)
+# ENCODER MODULES
 # ==============================================================================
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Retention-Only Encoder  (NEW — replaces U-Net for large-scale experiments)
+# ──────────────────────────────────────────────────────────────────────────────
+# Architecture:
+#   Input nodes  →  Linear embedding (128d)
+#                →  EncoderRetentionLayer × encoder_layer_num   [O(N·d²)]
+#                →  encoded_nodes
+#
+# multi_level_context = mean-pool of encoded_nodes  (B, embedding_dim)
+# The decoder's context_dim is therefore just embedding_dim (not 4×embedding_dim).
+#
+# Complexity argument for paper:
+#   "U-Net reduces O(N²) via pooling but keeps O(N²) local attention at each
+#    level.  Our retention-only encoder is O(N·d²) end-to-end — a theoretically
+#    cleaner contribution."
+# ──────────────────────────────────────────────────────────────────────────────
+
+class RetentionOnlyEncoder(nn.Module):
+    """
+    Flat encoder: Linear embedding → EncoderRetentionLayer × L.
+
+    Returns:
+        encoded_nodes      (B, N+1, D)
+        multi_level_context (B, D)      — mean-pool, used by decoder
+        D_mat               (B, H, N+1, N+1) | None
+    """
+
+    def __init__(self, **model_params):
+        super().__init__()
+        self.model_params   = model_params
+        embedding_dim       = model_params['embedding_dim']
+        layer_num           = model_params.get('encoder_layer_num', 6)
+        self.use_spatial_decay = model_params.get('use_spatial_decay', False)
+
+        self.embedding_depot = nn.Linear(2, embedding_dim)
+        self.embedding_node  = nn.Linear(5, embedding_dim)
+
+        if self.use_spatial_decay:
+            self.decay_kernel = SpatialSemanticDecay(**model_params)
+        else:
+            self.decay_kernel = None
+
+        self.layers = nn.ModuleList(
+            [EncoderRetentionLayer(**model_params) for _ in range(layer_num)]
+        )
+
+    def _build_D_mat(self, depot_xy, node_xy_demand_tw):
+        B = depot_xy.size(0)
+        coords      = torch.cat([depot_xy, node_xy_demand_tw[:, :, :2]], dim=1)  # (B, N+1, 2)
+        cust_raw    = node_xy_demand_tw[:, :, 2:]                                 # (B, N, 3)
+        pad_cust    = torch.zeros(B, cust_raw.size(1), 5 - cust_raw.size(2),
+                                  device=depot_xy.device, dtype=depot_xy.dtype)
+        cust_feats  = torch.cat([cust_raw, pad_cust], dim=2)                     # (B, N, 5)
+        depot_feats = torch.zeros(B, 1, 5, device=depot_xy.device, dtype=depot_xy.dtype)
+        node_feats  = torch.cat([depot_feats, cust_feats], dim=1)                # (B, N+1, 5)
+        return self.decay_kernel(coords, node_feats)                             # (B, H, N+1, N+1)
+
+    def forward(self, depot_xy, node_xy_demand_tw):
+        x = torch.cat(
+            (self.embedding_depot(depot_xy),
+             self.embedding_node(node_xy_demand_tw)),
+            dim=1,
+        )   # (B, N+1, D)
+
+        D_mat = self._build_D_mat(depot_xy, node_xy_demand_tw) \
+                if (self.use_spatial_decay and self.decay_kernel is not None) else None
+
+        for layer in self.layers:
+            x = layer(x, D_mat=D_mat)   # each layer: (B, N+1, D) → (B, N+1, D)
+
+        multi_level_context = x.mean(dim=1)   # (B, D)
+        return x, multi_level_context, D_mat
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# U-Net Encoder  (kept for backward compatibility / ablation)
+# ──────────────────────────────────────────────────────────────────────────────
 
 class gPool(nn.Module):
     def __init__(self, in_channels, target_num_nodes):
@@ -43,23 +121,22 @@ class gUnpool(nn.Module):
 
 class UNet_Encoder(nn.Module):
     """
-    MODIFIED U-Net Encoder.
-    It now returns the final node embeddings AND a concatenated vector of
-    context summaries from every level of the U-Net.
+    Original U-Net Encoder.
+    Returns (encoded_nodes, multi_level_context, D_mat).
+    multi_level_context has shape (B, 4·embedding_dim) — 3 down-levels + bottleneck.
+    Kept for ablation; use RetentionOnlyEncoder for large-scale (N ≥ 200) experiments.
     """
     def __init__(self, **model_params):
         super().__init__()
         self.model_params = model_params
         embedding_dim = self.model_params['embedding_dim']
-        self.node_schedule = [75, 50, 25]
+        self.node_schedule = [40, 30, 20]
         self.unet_layers_per_level = self.model_params.get('unet_layers_per_level', 1)
         self.use_spatial_decay = self.model_params.get('use_spatial_decay', False)
         
         self.embedding_depot = nn.Linear(2, embedding_dim)
         self.embedding_node = nn.Linear(5, embedding_dim)
 
-        # Shared spatial-semantic decay kernel (computed once, reused across layers)
-        # Only instantiated when use_spatial_decay=True
         if self.use_spatial_decay:
             self.decay_kernel = SpatialSemanticDecay(**model_params)
         else:
@@ -90,32 +167,23 @@ class UNet_Encoder(nn.Module):
     def forward(self, depot_xy, node_xy_demand_tw):
         x = torch.cat((self.embedding_depot(depot_xy), self.embedding_node(node_xy_demand_tw)), dim=1)
         
-        # Precompute spatial-semantic decay matrix once for entire forward pass
-        # coords: (B, N+1, 2), node_feats: (B, N+1, 5)
         if self.use_spatial_decay and self.decay_kernel is not None:
             B = depot_xy.size(0)
-            # coords: (B, N+1, 2) — depot coord + customer coords
             coords = torch.cat([depot_xy, node_xy_demand_tw[:, :, :2]], dim=1)
-
-            # node_feats: (B, N+1, 5)
-            # depot row = all zeros (no demand, no time window)
-            # customer rows = [demand, tw_start, tw_end] → zero-pad to 5
-            cust_raw   = node_xy_demand_tw[:, :, 2:]                             # (B, N, 3)
+            cust_raw   = node_xy_demand_tw[:, :, 2:]
             pad_cust   = torch.zeros(B, cust_raw.size(1), 5 - cust_raw.size(2),
                                      device=depot_xy.device, dtype=depot_xy.dtype)
-            cust_feats = torch.cat([cust_raw, pad_cust], dim=2)                  # (B, N, 5)
-            depot_feats = torch.zeros(B, 1, 5,
-                                      device=depot_xy.device, dtype=depot_xy.dtype)
-            node_feats  = torch.cat([depot_feats, cust_feats], dim=1)            # (B, N+1, 5)
-            D_mat = self.decay_kernel(coords, node_feats)                        # (B, H, N+1, N+1)
+            cust_feats = torch.cat([cust_raw, pad_cust], dim=2)
+            depot_feats = torch.zeros(B, 1, 5, device=depot_xy.device, dtype=depot_xy.dtype)
+            node_feats  = torch.cat([depot_feats, cust_feats], dim=1)
+            D_mat = self.decay_kernel(coords, node_feats)
         else:
             D_mat = None
 
         level_context_vectors = []
-
-        # --- Downsampling Path ---
         skip_connections = []
         pooling_indices = []
+
         for i in range(len(self.node_schedule)):
             x = self.down_convs[i](x)
             skip_connections.append(x)
@@ -124,11 +192,9 @@ class UNet_Encoder(nn.Module):
             pooling_indices.append(indices)
             x = pooled_x
             
-        # --- Bottleneck ---
         x = self.bottleneck_convs(x)
         level_context_vectors.append(x.mean(dim=1))
 
-        # --- Upsampling Path ---
         skip_connections.reverse()
         pooling_indices.reverse()
         
@@ -139,64 +205,100 @@ class UNet_Encoder(nn.Module):
             x = self.up_convs[i](x)
         
         multi_level_context = torch.cat(level_context_vectors, dim=1)
-
-        # Return D_mat so MTLModel_ET can pass it to EncoderRetentionLayer
         return x, multi_level_context, D_mat
 
 class MTLModel_ET(nn.Module):
+    """
+    Multi-Task VRP solver supporting two encoder backends:
+
+    encoder_type='retention'  (NEW, recommended for N ≥ 200)
+        RetentionOnlyEncoder: flat embedding → EncoderRetentionLayer × L
+        Complexity: O(N·d²) end-to-end (no O(N²) path unless use_spatial_decay=True)
+        multi_level_context: (B, D)  — mean-pool of encoded_nodes
+
+    encoder_type='unet'  (original, default — backward compatible)
+        UNet_Encoder + optional global refinement layers
+        multi_level_context: (B, 4·D)  — 3 levels + bottleneck concatenated
+
+    All other components (HRM decoder, DTM, spatial decay) work identically
+    regardless of encoder_type.
+    """
     def __init__(self, **model_params):
         super().__init__()
         self.model_params = model_params
-        self.encoder = UNet_Encoder(**model_params)
+        embedding_dim = model_params['embedding_dim']
+
+        # ── Encoder selection ──────────────────────────────────────────────
+        self.encoder_type = model_params.get('encoder_type', 'unet')
+
+        if self.encoder_type == 'retention':
+            self.encoder = RetentionOnlyEncoder(**model_params)
+            # context_dim = D (single mean-pool vector)
+            self._context_dim = embedding_dim
+            # No separate refinement layers needed — already baked into the stack
+            self.global_refinement_layers = nn.ModuleList()
+        else:
+            # encoder_type == 'unet'
+            self.encoder = UNet_Encoder(**model_params)
+            # context_dim = 4·D  (3 down-levels + bottleneck)
+            num_context_levels = 3 + 1
+            self._context_dim = embedding_dim * num_context_levels
+
+            # Optional global refinement after U-Net
+            self.use_retention_encoder = model_params.get('use_retention_encoder', False)
+            refinement_layer_num = model_params.get('refinement_layer_num', 2)
+            if self.use_retention_encoder:
+                self.global_refinement_layers = nn.ModuleList(
+                    [EncoderRetentionLayer(**model_params) for _ in range(refinement_layer_num)]
+                )
+            else:
+                self.global_refinement_layers = nn.ModuleList(
+                    [EncoderLayer(**model_params) for _ in range(refinement_layer_num)]
+                )
+
+        # Expose for decoder construction
+        model_params['_context_dim'] = self._context_dim
+
+        # ── Decoder ────────────────────────────────────────────────────────
         self.decoder = MTL_Decoder(**model_params)
 
-        # --- Encoder global refinement after U-Net ---
-        # use_retention_encoder=True  → EncoderRetentionLayer (O(N·d²) or O(N²) with spatial decay)
-        # use_retention_encoder=False → standard EncoderLayer attention (default)
-        self.use_retention_encoder = model_params.get('use_retention_encoder', False)
-        refinement_layer_num = model_params.get('refinement_layer_num', 2)
-
-        if self.use_retention_encoder:
-            self.global_refinement_layers = nn.ModuleList(
-                [EncoderRetentionLayer(**model_params) for _ in range(refinement_layer_num)]
-            )
-        else:
-            self.global_refinement_layers = nn.ModuleList(
-                [EncoderLayer(**model_params) for _ in range(refinement_layer_num)]
-            )
-
-        # --- Dynamic Task Memory (DTM) ---
-        # use_dtm=True  → per-step dynamic task conditioning via CrossAttn(E_task, S_global)
-        # use_dtm=False → static multi_level_context from U-Net (default, backward compat)
+        # ── Dynamic Task Memory (DTM) ──────────────────────────────────────
         self.use_dtm = model_params.get('use_dtm', False)
         if self.use_dtm:
             self.dtm = DynamicTaskMemory(**model_params)
 
-        self.encoded_nodes = None
-        self.multi_level_context = None
-        self.task_emb = None   # precomputed once per instance, used by DTM each step
-        self.device = torch.device('cuda', torch.cuda.current_device()) if 'device' not in model_params.keys() else model_params['device']
+        self.encoded_nodes        = None
+        self.multi_level_context  = None
+        self.task_emb             = None
+        self.device = (torch.device('cuda', torch.cuda.current_device())
+                       if 'device' not in model_params else model_params['device'])
 
     def pre_forward(self, reset_state):
-        depot_xy = reset_state.depot_xy
-        node_xy = reset_state.node_xy
-        node_demand = reset_state.node_demand
-        node_tw_start = reset_state.node_tw_start
-        node_tw_end = reset_state.node_tw_end
+        depot_xy       = reset_state.depot_xy
+        node_xy        = reset_state.node_xy
+        node_demand    = reset_state.node_demand
+        node_tw_start  = reset_state.node_tw_start
+        node_tw_end    = reset_state.node_tw_end
         
-        node_xy_demand_tw = torch.cat((node_xy, node_demand[:, :, None], node_tw_start[:, :, None], node_tw_end[:, :, None]), dim=2)
-        
-        # 1. U-Net encoder → also returns D_mat (spatial decay, may be None)
-        unet_output_nodes, self.multi_level_context, D_mat = self.encoder(depot_xy, node_xy_demand_tw)
-        
-        # 2. Global refinement (attention or retention)
-        refined_nodes = unet_output_nodes
+        node_xy_demand_tw = torch.cat(
+            (node_xy, node_demand[:, :, None],
+             node_tw_start[:, :, None], node_tw_end[:, :, None]),
+            dim=2,
+        )
+
+        # 1. Encoder
+        encoded_nodes, self.multi_level_context, D_mat = self.encoder(
+            depot_xy, node_xy_demand_tw
+        )
+
+        # 2. Optional U-Net global refinement (skipped for retention encoder)
+        refined_nodes = encoded_nodes
         for layer in self.global_refinement_layers:
-            if self.use_retention_encoder and isinstance(layer, EncoderRetentionLayer):
+            if isinstance(layer, EncoderRetentionLayer):
                 refined_nodes = layer(refined_nodes, D_mat=D_mat)
             else:
                 refined_nodes = layer(refined_nodes)
-            
+
         self.encoded_nodes = refined_nodes
         self.decoder.set_kv(self.encoded_nodes)
 
@@ -253,10 +355,13 @@ class MTLModel_ET(nn.Module):
 
 class MTL_Decoder(nn.Module):
     """
-    Decoder nhận multi-level context từ U-Net encoder.
+    Decoder nhận multi-level context từ encoder.
     Hỗ trợ:
       - HierarchicalRouteMemory (S_local + S_global) thay RouteRetentionMemory cũ
       - DynamicTaskMemory delta_q (passed từ MTLModel_ET.forward)
+      - context_dim tự động theo encoder_type:
+          'unet'      → 4 × embedding_dim  (3 down-levels + bottleneck)
+          'retention' → embedding_dim       (mean-pool của encoded_nodes)
     """
     def __init__(self, **model_params):
         super().__init__()
@@ -265,8 +370,10 @@ class MTL_Decoder(nn.Module):
         head_num = self.model_params['head_num']
         qkv_dim = self.model_params['qkv_dim']
 
-        num_context_levels = 3 + 1
-        context_dim = embedding_dim * num_context_levels
+        # context_dim depends on encoder; MTLModel_ET writes '_context_dim' before
+        # constructing the decoder so this is always available.
+        context_dim = model_params.get('_context_dim', embedding_dim * 4)
+
         self.use_retention_decoder = self.model_params.get('use_retention_decoder', False)
 
         self.Wq_last = nn.Linear(embedding_dim + 4 + context_dim, head_num * qkv_dim, bias=False)
@@ -316,11 +423,21 @@ class MTL_Decoder(nn.Module):
             route_token = F.relu(self.retention_in(input_cat))
 
             # HierarchicalRouteMemory returns (out, (S_local, S_global))
-            route_token, self.route_memory_state = self.route_retention(
+            route_token, new_state = self.route_retention(
                 route_token,
                 state=self.route_memory_state,
                 reset_mask=reset_mask,
                 depot_emb=depot_emb,
+            )
+            # Hướng 2 — TBPTT detach: cắt gradient graph qua time axis.
+            # Mỗi step chỉ backprop qua bước hiện tại, không tích luỹ activation
+            # của toàn bộ decode trajectory → giảm activation memory ~T× (T = tour length).
+            # Trade-off: gradient không flow qua state từ step cũ, nhưng trong
+            # POMO/VRP thực tế điều này không ảnh hưởng nhiều vì reward signal
+            # đã được accumulate ở cấp episode (REINFORCE loss).
+            self.route_memory_state = (
+                new_state[0].detach(),
+                new_state[1].detach(),
             )
             q = reshape_by_heads(self.Wq_retained(route_token), head_num=head_num)
         else:

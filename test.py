@@ -22,7 +22,8 @@ def args2dict(args):
                     "use_retention_encoder": args.use_retention_encoder,
                     "refinement_layer_num": args.refinement_layer_num,
                     "use_dtm": args.use_dtm,
-                    "use_spatial_decay": args.use_spatial_decay}
+                    "use_spatial_decay": args.use_spatial_decay,
+                    "encoder_type": args.encoder_type}
     tester_params = {"checkpoint": args.checkpoint, "test_episodes": args.test_episodes, "test_batch_size": args.test_batch_size,
                      "sample_size": args.sample_size, "aug_factor": args.aug_factor, "aug_batch_size": args.aug_batch_size,
                      "test_set_path": args.test_set_path, "test_set_opt_sol_path": args.test_set_opt_sol_path,
@@ -74,6 +75,11 @@ if __name__ == "__main__":
                         help="enable Dynamic Task Memory: per-step task conditioning via CrossAttn(E_task, S_global) instead of static multi_level_context")
     parser.add_argument('--use_spatial_decay', action='store_true',
                         help="enable Spatial-Semantic Decay Kernel in encoder retention: D[i,j]=exp(-λ·f(coord_i,coord_j,...)) instead of D=1")
+    parser.add_argument('--encoder_type', type=str, default='unet',
+                        choices=['unet', 'retention'],
+                        help="must match the encoder_type used during training. "
+                             "'unet': original U-Net encoder; "
+                             "'retention': flat RetentionOnlyEncoder (O(N·d²)).")
 
     # tester_params
     parser.add_argument('--checkpoint', type=str, default=None, help="load pretrained model to evaluate")

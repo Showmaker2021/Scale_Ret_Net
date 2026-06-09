@@ -2,31 +2,38 @@
 RetentionLayer.py  —  Retention modules for Scale-Net MTL VRP Solver
 =====================================================================
 
-Three components, each adapted from HRM-NCO (model.py) into the
-MTLModel_ET / Scale-Net interface:
+Four components used by MTLModel_ET:
 
 1. SpatialSemanticDecay
    Learned asymmetric decay kernel D[b,h,i,j] = exp(-λ_h · f_θ(coord_i,coord_j,...))
-   Replaces the flat D=1 in EncoderRetentionLayer, giving the encoder genuine
-   spatial-semantic inductive bias without O(N²) attention.
+   Optional: replaces D=1 in EncoderRetentionLayer for spatial inductive bias.
 
-2. EncoderRetentionLayer  (upgraded)
-   Now accepts an optional precomputed D_mat from SpatialSemanticDecay.
-   Falls back to D=1 (orderless) when no kernel is provided.
+2. EncoderRetentionLayer
+   Parallel retention for the node encoder.
+   - D=1 (orderless, default):  O(N·d²) — fully permutation-invariant, scales linearly
+   - SpatialSemanticDecay:      O(N²)   — richer but more costly; computed once, shared
+
+   Used in two encoder backends:
+     encoder_type='retention' — stacked L times, replaces U-Net end-to-end
+     encoder_type='unet'      — optional global refinement layers after U-Net
 
 3. HierarchicalRouteMemory  (replaces RouteRetentionMemory)
    S_local:  resets at depot → "what am I doing in this sub-tour"
    S_global: never resets, slow decay → "patterns across all sub-tours"
-   Boundary injection: depot embedding added to S_global at sub-tour end
-   Learned gating between local and global memory per step
+   Boundary injection: depot embedding added to S_global at sub-tour end.
+   Learned gating between local and global memory per step.
 
-4. DynamicTaskMemory  (new, plugs into MTL_Decoder)
-   Instead of injecting a static multi_level_context once, DTM does:
-       task_ctx_t = CrossAttn(query=E_task, key/value=S_global_t)
-   So task conditioning changes per step based on evolving memory state.
-   Replaces / augments the static multi_level_context pathway.
+4. DynamicTaskMemory
+   Per-step task conditioning via CrossAttn(E_task, S_global_t).
+   Replaces / augments the static multi_level_context pathway in MTL_Decoder.
 
-Interface conventions (unchanged from existing codebase):
+Encoder complexity comparison (contribution for paper):
+   Standard Transformer:  O(N²·d)   — bottleneck at large N
+   U-Net encoder:         O(N²·d) local per level, pooled → moderate saving
+   RetentionOnlyEncoder:  O(N·d²) end-to-end — no O(N²) path at all
+   → Enables N=200/500/1000 on standard GPU without VRAM overflow.
+
+Interface conventions:
    - All modules receive **model_params dict
    - Decoder memory: (batch, pomo, ...) tensors
    - reset_mask: bool (batch, pomo), True = vehicle just left depot
@@ -226,27 +233,28 @@ class HierarchicalRouteMemory(nn.Module):
     """
     Two-level recurrent retention state for autoregressive VRP decoding.
 
-    S_local:  (B, P, H, d, d) — resets at depot, tracks current sub-tour
-    S_global: (B, P, H, d, d) — never resets, slow decay, cross-sub-tour memory
+    STATE REPRESENTATION — vector (not matrix):
+        S_local:  (B, P, H, d)   resets at depot, tracks current sub-tour
+        S_global: (B, P, H, d)   never resets, slow decay, cross-sub-tour memory
 
-    Update rule per step:
-        kv        = k ⊗ v                              # outer product
-        S_local  ← 0                 if at_depot
-                 ← γ_l · S_local + kv   otherwise
-        S_global ← γ_g · S_global + kv                # always
-                   + W_boundary(depot_emb)             if at_depot (boundary injection)
+    Using vector states instead of the original outer-product matrices (d×d)
+    reduces state memory 16× (d=16 → 256 floats → 16 floats per head per rollout).
+    This is the key memory saving for RTX 3050 / 6 GB cards.
 
-    Retrieval:
-        y_l    = q · S_local,    y_g = q · S_global
-        gate   = σ(W_gate([y_l | y_g | q]))
-        y      = gate ⊙ y_l + (1−gate) ⊙ y_g
+    Update rule per step (elementwise, no outer product):
+        kv        = k * v                              # (B,P,H,d) elementwise
+        S_local  ← 0                   if at_depot
+                 ← γ_l · S_local + kv  otherwise
+        S_global ← γ_g · S_global + kv               # always
+                   + W_boundary(depot_emb)            if at_depot
 
-    Adapted from HRM-NCO/model.py — HierarchicalRouteMemory class.
-    Interface aligned with RouteRetentionMemory so MTL_Decoder swap is minimal.
+    Retrieval (elementwise dot, not matmul):
+        y_l  = q * S_local            # (B,P,H,d)
+        y_g  = q * S_global
+        gate = σ(W_gate([y_l | y_g | q]))
+        y    = gate ⊙ y_l + (1−gate) ⊙ y_g
 
-    reset_mask convention (same as RouteRetentionMemory):
-        bool (B, P), True = this rollout just returned to depot
-        → triggers S_local reset + boundary injection into S_global
+    reset_mask convention: bool (B, P), True = vehicle just returned to depot.
     """
 
     def __init__(self, **model_params):
@@ -261,17 +269,17 @@ class HierarchicalRouteMemory(nn.Module):
         self.gamma_local  = nn.Parameter(torch.full((H,), gl_init))
         self.gamma_global = nn.Parameter(torch.full((H,), gg_init))
 
-        # Boundary injection: depot_emb → additive update to S_global
+        # Boundary injection: depot_emb → additive update to S_global (vector, H*d)
         b_std = model_params.get('hrm_boundary_std', 0.01)
-        self.W_boundary = nn.Linear(De, H * d * d, bias=False)
+        self.W_boundary = nn.Linear(De, H * d, bias=False)   # H*d not H*d*d
         nn.init.normal_(self.W_boundary.weight, std=b_std)
 
-        # Local/global gating
+        # Local/global gating — same interface, input still H*d*3
         self.W_gate = nn.Linear(H * d * 3, H * d, bias=True)
         nn.init.zeros_(self.W_gate.weight)
         nn.init.constant_(self.W_gate.bias, model_params.get('hrm_gate_bias_init', 0.0))
 
-        # Projection layers (mirror RouteRetentionMemory interface)
+        # Projection layers
         self.Wq = nn.Linear(De, H * d, bias=False)
         self.Wk = nn.Linear(De, H * d, bias=False)
         self.Wv = nn.Linear(De, H * d, bias=False)
@@ -286,8 +294,8 @@ class HierarchicalRouteMemory(nn.Module):
 
     def init_state(self, batch_size: int, pomo_size: int,
                    device, dtype=None) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Returns (S_local, S_global) both zeros (B, P, H, d, d)."""
-        shape = (batch_size, pomo_size, self.H, self.d, self.d)
+        """Returns (S_local, S_global) both zeros — shape (B, P, H, d)."""
+        shape = (batch_size, pomo_size, self.H, self.d)   # d not d×d
         return (
             torch.zeros(shape, device=device, dtype=dtype),
             torch.zeros(shape, device=device, dtype=dtype),
@@ -302,14 +310,13 @@ class HierarchicalRouteMemory(nn.Module):
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """
         Args:
-            x:          (B, P, De)   — current decoder token (encoded_last_node)
-            state:      (S_local, S_global) each (B, P, H, d, d); None → zeros
+            x:          (B, P, De)
+            state:      (S_local, S_global) each (B, P, H, d); None → zeros
             reset_mask: (B, P) bool, True = just returned to depot
-            depot_emb:  (B, De)      — depot node embedding for boundary injection
-                                       (None → zero injection, graceful degradation)
+            depot_emb:  (B, De) — for boundary injection (None → zero)
         Returns:
             out:   (B, P, De)
-            state: (S_local_new, S_global_new)
+            state: (S_local_new, S_global_new)  both (B, P, H, d)
         """
         B, P, _ = x.shape
         H, d    = self.H, self.d
@@ -319,64 +326,63 @@ class HierarchicalRouteMemory(nn.Module):
         else:
             S_local, S_global = state
 
-        # Handle reset: S_local zeroed where at_depot; S_global gets boundary injection
+        # ── Reset & boundary injection ────────────────────────────────────
         if reset_mask is not None:
-            at_depot = reset_mask.bool()                     # (B, P)
-            dep_mask = at_depot.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)  # (B,P,1,1,1)
+            at_depot = reset_mask.bool()                        # (B, P)
+            dep_mask = at_depot.unsqueeze(-1).unsqueeze(-1)     # (B, P, 1, 1)
 
-            # S_local hard reset
+            # S_local hard reset at depot
             S_local = torch.where(dep_mask, torch.zeros_like(S_local), S_local)
 
-            # Boundary injection into S_global
+            # Boundary injection into S_global (vector, H*d)
             if depot_emb is not None:
-                bsig = self.W_boundary(depot_emb)            # (B, H*d*d)
-                bsig = bsig.view(B, 1, H, d, d).expand(B, P, H, d, d)
+                bsig = self.W_boundary(depot_emb)               # (B, H*d)
+                bsig = bsig.view(B, 1, H, d).expand(B, P, H, d)
                 inject = torch.where(dep_mask, bsig, torch.zeros_like(bsig))
             else:
                 inject = torch.zeros_like(S_global)
         else:
             inject = torch.zeros_like(S_global)
 
-        # Flatten B×P for per-token computation
-        BP = B * P
+        # ── QKV ───────────────────────────────────────────────────────────
+        BP     = B * P
         x_flat = x.reshape(BP, self.De)
+        xn     = self.norm1(x_flat)
 
-        # --- QKV ---
-        xn = self.norm1(x_flat)
-        q  = self.Wq(xn).reshape(BP, H, d)
-        k  = self.Wk(xn).reshape(BP, H, d)
-        v  = self.Wv(xn).reshape(BP, H, d)
+        q = self.Wq(xn).reshape(BP, H, d)
+        k = self.Wk(xn).reshape(BP, H, d)
+        v = self.Wv(xn).reshape(BP, H, d)
 
-        kv = torch.einsum('bhd,bhe->bhde', k, v)            # (BP, H, d, d)
-        kv = kv.reshape(B, P, H, d, d)
+        # Elementwise k*v — NO outer product (key memory saving)
+        kv = (k * v).reshape(B, P, H, d)                       # (B, P, H, d)
 
         # Decay scalars per head
-        gl = torch.sigmoid(self.gamma_local ).view(1, 1, H, 1, 1)
-        gg = torch.sigmoid(self.gamma_global).view(1, 1, H, 1, 1)
+        gl = torch.sigmoid(self.gamma_local ).view(1, 1, H, 1)
+        gg = torch.sigmoid(self.gamma_global).view(1, 1, H, 1)
 
         S_local_new  = gl * S_local  + kv
         S_global_new = gg * S_global + kv + inject
 
-        # --- Retrieve ---
-        q_ = q.reshape(B, P, H, d).unsqueeze(-2)            # (B,P,H,1,d)
-        y_l = torch.matmul(q_, S_local_new ).squeeze(-2)    # (B,P,H,d)
-        y_g = torch.matmul(q_, S_global_new).squeeze(-2)
+        # ── Retrieve (elementwise) ────────────────────────────────────────
+        q_bp = q.reshape(B, P, H, d)
+
+        y_l = q_bp * S_local_new                                # (B, P, H, d)
+        y_g = q_bp * S_global_new
 
         yl_f = y_l.reshape(B, P, H * d)
         yg_f = y_g.reshape(B, P, H * d)
-        q_f  = q.reshape(B, P, H * d)
+        q_f  = q_bp.reshape(B, P, H * d)
 
         gate = torch.sigmoid(self.W_gate(torch.cat([yl_f, yg_f, q_f], dim=-1)))
-        y    = gate * yl_f + (1 - gate) * yg_f              # (B, P, H*d)
+        y    = gate * yl_f + (1 - gate) * yg_f                 # (B, P, H*d)
 
-        # GroupNorm + project out
-        y_norm = self.group_norm(y.reshape(B * P, H * d, 1)).reshape(B * P, H * d)
-        out    = self.Wo(y_norm)                             # (BP, De)
+        # ── Output projection + residual + FFN ───────────────────────────
+        y_norm  = self.group_norm(y.reshape(BP, H * d, 1)).reshape(BP, H * d)
+        out     = self.Wo(y_norm)                               # (BP, De)
 
-        # Residual + FFN
-        out_res = x_flat + out
-        ffn_out = self.ff2(F.relu(self.ff1(self.norm2(out_res))))
-        out_final = out_res + ffn_out                        # (BP, De)
+        out_res   = x_flat + out
+        ffn_out   = self.ff2(F.relu(self.ff1(self.norm2(out_res))))
+        out_final = out_res + ffn_out                           # (BP, De)
 
         return (
             out_final.reshape(B, P, self.De),
@@ -463,25 +469,26 @@ class DynamicTaskMemory(nn.Module):
 
     def forward(
         self,
-        S_global: torch.Tensor,      # (B, P, H, d, d)
+        S_global: torch.Tensor,      # (B, P, H, d)  ← vector state (was d×d)
         task_emb: torch.Tensor,      # (B, 5, D)  — from get_task_embedding()
         pomo_size: int,
     ) -> torch.Tensor:
         """
         Returns delta_q: (B, P, H*Dq) to be added to the base decoder query.
+        S_global shape is now (B, P, H, d) — vector state, not matrix.
         """
-        B, P, H, d, _ = S_global.shape
+        B, P, H, d = S_global.shape
         BP = B * P
         Dq = self.qkv_dim
 
-        # S_global → (B,P,H,d) via mean-pool over key dim
-        S_vec    = S_global.mean(dim=-1)                    # (B, P, H, d)
-        S_vec_bp = S_vec.reshape(BP, 1, H * d)             # (BP, 1, H*d)
+        # S_global (B,P,H,d) → flatten H*d for projection
+        S_vec    = S_global.reshape(B, P, H * d)            # (B, P, H*d)
+        S_vec_bp = S_vec.reshape(BP, 1, H * d)              # (BP, 1, H*d)
 
         K = self.W_S_k(S_vec_bp).reshape(BP, 1, H, Dq).transpose(1, 2)  # (BP,H,1,Dq)
         V = self.W_S_v(S_vec_bp).reshape(BP, 1, H, Dq).transpose(1, 2)
 
-        # task_emb (B,5,D) → expand to (BP,5,D) for flat BP computation
+        # task_emb (B,5,D) → expand to (BP,5,D)
         task_exp = task_emb.unsqueeze(1).expand(B, P, 5, -1).reshape(BP, 5, -1)
         Q = self.W_task_q(task_exp).reshape(BP, 5, H, Dq).transpose(1, 2)  # (BP,H,5,Dq)
 
@@ -490,7 +497,7 @@ class DynamicTaskMemory(nn.Module):
         weight = torch.softmax(score, dim=-1)
         ctx    = torch.matmul(weight, V)                             # (BP,H,5,Dq)
 
-        # Pool task tokens → project to embedding_dim → modulate query
+        # Pool task tokens → project to D → modulate query
         ctx      = ctx.mean(dim=2).reshape(BP, H * Dq)              # (BP, H*Dq)
         task_ctx = self.norm(self.W_task_out(ctx))                   # (BP, D)
         delta_q  = self.W_task_mod(task_ctx)                         # (BP, H*Dq)

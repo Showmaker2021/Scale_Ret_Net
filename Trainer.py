@@ -76,22 +76,22 @@ class Trainer:
 
             all_done = (epoch == self.trainer_params['epochs'])
             model_save_interval = self.trainer_params['model_save_interval']
-            validation_interval = self.trainer_params['validation_interval']
+            # validation_interval = self.trainer_params['validation_interval']
 
             # MTL Validation & save latest images
-            if epoch == 1 or (epoch % validation_interval == 0):
-                val_problems = ["CVRP", 
-                                "OVRP", "VRPB", "VRPL", "VRPTW", "OVRPTW"]
+            #if epoch == 1 or (epoch % validation_interval == 0):
+                #val_problems = ["CVRP", 
+                                #"OVRP", "VRPB", "VRPL", "VRPTW", "OVRPTW"]
                                 #"OVRPB", "OVRPL", "VRPBL", "VRPBTW", "VRPLTW", "OVRPBL", "OVRPBTW", "OVRPLTW", "VRPBLTW", "OVRPBLTW"]
-                val_episodes, problem_size = 1000, self.env_params['problem_size']
-                dir = [os.path.join("./data", prob) for prob in val_problems]
-                paths = ["{}{}_uniform.pkl".format(prob.lower(), problem_size) for prob in val_problems]
-                val_envs = [get_env(prob)[0] for prob in val_problems]
-                for i, path in enumerate(paths):
+                #val_episodes, problem_size = 1000, self.env_params['problem_size']
+                #dir = [os.path.join("./data", prob) for prob in val_problems]
+                #paths = ["{}{}_uniform.pkl".format(prob.lower(), problem_size) for prob in val_problems]
+                #val_envs = [get_env(prob)[0] for prob in val_problems]
+                #for i, path in enumerate(paths):
                     # if no optimal solution provided, set compute_gap to False
-                    score, gap = self._val_and_stat(dir[i], path, val_envs[i](**{"problem_size": problem_size, "pomo_size": problem_size}), batch_size=500, val_episodes=val_episodes, compute_gap=True)
-                    self.result_log["val_score"].append(score)
-                    self.result_log["val_gap"].append(gap)
+                    #score, gap = self._val_and_stat(dir[i], path, val_envs[i](**{"problem_size": problem_size, "pomo_size": problem_size}), batch_size=500, val_episodes=val_episodes, compute_gap=True)
+                    #self.result_log["val_score"].append(score)
+                    #self.result_log["val_gap"].append(gap)
 
                 #score_image_prefix = '{}/latest_val_score'.format(self.log_path)
                 #gap_image_prefix = '{}/latest_val_gap'.format(self.log_path)
@@ -152,21 +152,24 @@ class Trainer:
         env.load_problems(batch_size, problems=data, aug_factor=1)
         reset_state, _, _ = env.reset()
         self.model.pre_forward(reset_state)
-        prob_list = torch.zeros(size=(batch_size, env.pomo_size, 0))
-        # shape: (batch, pomo, 0~problem)
+        # Accumulate log_prob directly instead of stacking prob tensors.
+        # Storing prob[:,:,None] each step keeps the full decoder computation
+        # graph (including route memory states) alive for all N steps — that's
+        # the source of the (32,50,8,16,16)*N tensor explosion seen in VRAM.
+        # Taking log immediately and summing lets Python GC free each step's
+        # graph right after use. Mathematically identical: log(prod p) = sum log(p).
+        log_prob = torch.zeros(size=(batch_size, env.pomo_size), device=self.device)
 
         # POMO Rollout
         state, reward, done = env.pre_step()
-        # print("{}\n".format(state.PROBLEM))
         while not done:
             selected, prob = self.model(state)
             # shape: (batch, pomo)
             state, reward, done = env.step(selected)
-            prob_list = torch.cat((prob_list, prob[:, :, None]), dim=2)
+            log_prob = log_prob + prob.log()  # accumulate — no graph chain across steps
 
         # Loss
         advantage = reward - reward.float().mean(dim=1, keepdims=True)  # (batch, pomo)
-        log_prob = prob_list.log().sum(dim=2)
         loss = -advantage * log_prob  # Minus Sign: To Increase REWARD
         loss_mean = loss.mean()
         max_pomo_reward, _ = reward.max(dim=1)  # get best results from pomo

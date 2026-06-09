@@ -1,0 +1,1 @@
+python train.py --problem=Train_ALL --model_type=MTL_ET --use_retention_encoder --use_retention_decoder --use_dtm --use_spatial_decay --refinement_layer_num 2 --retention_layer_num 1 --gpu_id 0 --problem_size 100 --pomo_size 100
